@@ -34,9 +34,50 @@ private let axCallback: AXObserverCallback = { _, _, _, refcon in
     Unmanaged<MenuBarReader>.fromOpaque(refcon).takeUnretainedValue().scheduleRefresh()
 }
 
+/// AX can report an empty or half-built menu while the frontmost app changes.
+/// Bridge only a brief gap following a drawable menu. A persistent icon-only
+/// menu still belongs to macOS. Use a fixed deadline even if AX keeps notifying.
+struct MenuTransition {
+    private(set) var items: [MenuTitle] = []
+    private var waitingSince: TimeInterval?
+    private let grace: TimeInterval = 0.4
+
+    static func drawable(_ entries: [MenuTitle]) -> Bool {
+        !entries.isEmpty && entries.dropFirst().allSatisfy { !$0.title.isEmpty }
+    }
+
+    mutating func receive(_ next: [MenuTitle], at now: TimeInterval) -> TimeInterval? {
+        let ready = Self.drawable(next) && next.contains { $0.kind == .appName }
+        if !ready && Self.drawable(items) {
+            let start = waitingSince ?? now
+            waitingSince = start
+            let elapsed = now - start
+            if elapsed < grace {
+                // Don't leave the previous app's labels over the new app's menus.
+                // Keep the Apple menu and any titles already reported by AX.
+                if elapsed >= 0.04, let apple = items.first, apple.kind == .apple {
+                    let current = next.filter { $0.kind == .apple || !$0.title.isEmpty }
+                    if current.first?.kind == .apple {
+                        items = current
+                    } else {
+                        items = [MenuTitle(title: apple.title, frame: apple.frame, kind: .apple,
+                                           selected: false, enabled: true)]
+                    }
+                }
+                return min(grace - elapsed, elapsed < 0.1 ? 0.02 : 0.05)
+            }
+        }
+        waitingSince = nil
+        items = next
+        return nil
+    }
+}
+
 final class MenuBarReader {
     var onChange: (() -> Void)?
-    private(set) var items: [MenuTitle] = []
+    private var transition = MenuTransition()
+    private var retry: DispatchWorkItem?
+    var items: [MenuTitle] { transition.items }
     private var appElement: AXUIElement?
     private var observer: AXObserver?
     private var pending = false
@@ -44,12 +85,13 @@ final class MenuBarReader {
     /// True when every menu can be redrawn as text. Some apps put icons instead of titles in the
     /// menu bar; Sheer can't redraw those, so it falls back to the system menu bar for that app.
     var isDrawable: Bool {
-        !items.isEmpty && items.dropFirst().allSatisfy { !$0.title.isEmpty }
+        MenuTransition.drawable(items)
     }
 
     func attach(to app: NSRunningApplication?) {
         detach()
-        guard let app, AXIsProcessTrusted() else { update([]); return }
+        guard AXIsProcessTrusted() else { update([], trusted: false); return }
+        guard let app else { update([]); return }
         let pid = app.processIdentifier
         let el = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(el, 0.25)
@@ -70,6 +112,8 @@ final class MenuBarReader {
     }
 
     func detach() {
+        retry?.cancel()
+        retry = nil
         if let observer {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         }
@@ -90,7 +134,8 @@ final class MenuBarReader {
     }
 
     func refresh() {
-        guard let el = appElement, AXIsProcessTrusted() else { update([]); return }
+        guard AXIsProcessTrusted() else { update([], trusted: false); return }
+        guard let el = appElement else { update([]); return }
         guard let barRef = axCopy(el, kAXMenuBarAttribute), CFGetTypeID(barRef) == AXUIElementGetTypeID() else {
             update([]); return
         }
@@ -113,10 +158,32 @@ final class MenuBarReader {
         update(result)
     }
 
-    private func update(_ new: [MenuTitle]) {
-        guard new != items else { return }
-        items = new
-        Debug.write(new.map { "\($0.title)\t\($0.frame)\tsel=\($0.selected)" }.joined(separator: "\n"), "menus.txt")
+    private func update(_ new: [MenuTitle], trusted: Bool = true) {
+        let previous = items
+        if !trusted { transition = MenuTransition() }
+        if let delay = transition.receive(new, at: ProcessInfo.processInfo.systemUptime) {
+            scheduleRetry(after: delay)
+        } else {
+            retry?.cancel()
+            retry = nil
+        }
+        guard previous != items else { return }
+        Debug.write(items.map { "\($0.title)\t\($0.frame)\tsel=\($0.selected)" }.joined(separator: "\n"), "menus.txt")
         onChange?()
+    }
+
+    private func scheduleRetry(after delay: TimeInterval) {
+        guard retry == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.retry = nil
+            if self.appElement == nil, let app = NSWorkspace.shared.menuBarOwningApplication {
+                self.attach(to: app)
+            } else {
+                self.refresh()
+            }
+        }
+        retry = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 }

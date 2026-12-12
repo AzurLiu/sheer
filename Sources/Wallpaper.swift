@@ -355,12 +355,59 @@ final class WallpaperProvider {
             return .systemDefault
         }
 
-        // Different wallpapers per display or per Space: one global file can't be right everywhere.
-        if let displays = root["Displays"] as? [String: Any], !displays.isEmpty { return .needsCapture("per-display wallpaper") }
-        if let spaces = root["Spaces"] as? [String: Any], !spaces.isEmpty { return .needsCapture("per-Space wallpaper") }
+        let displays = root["Displays"] as? [String: Any] ?? [:]
+        let spaces = root["Spaces"] as? [String: Any] ?? [:]
+        if !displays.isEmpty || !spaces.isEmpty {
+            // macOS can write the same still into several scopes, even on a single display.
+            if let picture = sharedPicture(root, displays: displays, spaces: spaces) {
+                return resolve(picture, dark: systemDark)
+            }
+            return .needsCapture(displays.isEmpty ? "per-Space wallpaper" : "per-display wallpaper")
+        }
+        guard let all = root["AllSpacesAndDisplays"] as? [String: Any] else { return .systemDefault }
+        return resolve(all, dark: systemDark)
+    }
 
-        guard let all = root["AllSpacesAndDisplays"] as? [String: Any],
-              let linked = (all["Linked"] ?? all["Desktop"]) as? [String: Any],
+    private static func sharedPicture(_ root: [String: Any], displays: [String: Any],
+                                      spaces: [String: Any]) -> [String: Any]? {
+        typealias Record = [String: Any]
+        var records = Array(displays.values)
+        for value in spaces.values {
+            guard let space = value as? Record else { return nil }
+            let nested = space["Displays"] as? Record ?? [:]
+            guard space["Default"] != nil || !nested.isEmpty else { return nil }
+            if let entry = space["Default"] { records.append(entry) }
+            records.append(contentsOf: nested.values)
+        }
+        for key in ["AllSpacesAndDisplays", "SystemDefault"] {
+            if let record = root[key] as? Record, record["Desktop"] != nil || record["Linked"] != nil {
+                records.append(record)
+            }
+        }
+        var common: URL?
+        for value in records {
+            guard let record = value as? Record,
+                  let desktop = (record["Linked"] ?? record["Desktop"]) as? Record,
+                  let content = desktop["Content"] as? Record,
+                  content["Shuffle"] == nil || content["Shuffle"] as? String == "$null",
+                  let choices = content["Choices"] as? [Record], choices.count == 1,
+                  choices[0]["Provider"] as? String == "com.apple.wallpaper.choice.image",
+                  let files = choices[0]["Files"] as? [Any], files.count == 1,
+                  let url = pictureURL(choices[0]), common == nil || common == url else { return nil }
+            common = url
+        }
+        return records.first as? Record
+    }
+
+    private static func pictureURL(_ choice: [String: Any]) -> URL? {
+        guard let first = (choice["Files"] as? [Any])?.first,
+              let str = (first as? [String: Any])?["relative"] as? String ?? first as? String,
+              let url = URL(string: str), url.isFileURL else { return nil }
+        return url.standardizedFileURL
+    }
+
+    private static func resolve(_ all: [String: Any], dark systemDark: Bool) -> Source {
+        guard let linked = (all["Linked"] ?? all["Desktop"]) as? [String: Any],
               let content = linked["Content"] as? [String: Any],
               let choice = (content["Choices"] as? [[String: Any]])?.first,
               let provider = choice["Provider"] as? String else { return .systemDefault }
@@ -380,11 +427,8 @@ final class WallpaperProvider {
         } else if style == 1 { dark = false } else if style == 2 { dark = true }
 
         // Picture wallpapers list their file.
-        if let first = (choice["Files"] as? [Any])?.first {
-            let str = (first as? [String: Any])?["relative"] as? String ?? first as? String
-            if let str, let url = URL(string: str), url.isFileURL, FileManager.default.fileExists(atPath: url.path) {
-                return .file(url, dark: dark, solar: solar)
-            }
+        if let url = pictureURL(choice), FileManager.default.fileExists(atPath: url.path) {
+            return .file(url, dark: dark, solar: solar)
         }
 
         // Built-in wallpapers: com.apple.wallpaper.choice.<name> → /System/Library/Desktop Pictures/.wallpapers/<Name>
